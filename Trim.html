@@ -104,6 +104,25 @@ function putLines(node,value,group,register){
  if(!group||!value.includes('\n')||!host||host.namespaceURI!=='http://www.w3.org/1999/xhtml'||host.matches('textarea,option,script,style,title')){
  node.data=value;return
  }
+ if(host.localName==='p'){
+ const lines=value.split('\n'),tail=[]
+ while(node.nextSibling)tail.push(node.nextSibling)
+ node.data=lines[0]
+ let last=host
+ for(let i=0;i<lines.length;i++){
+ const row=i===0?host:host.cloneNode(false)
+ if(i){
+ row.removeAttribute('id');row.removeAttribute('data-trim-node')
+ row.textContent=lines[i]
+ last.after(row);last=row
+ }
+ row.dataset.trimLine=group+'-'+i
+ if(!row.textContent&& !row.children.length)row.append(node.ownerDocument.createElement('br'))
+ if(register)register(row,group+'-'+i)
+ }
+ last.append(...tail)
+ return
+ }
  const rows=value.split('\n').map((line,i)=>{
  const span=node.ownerDocument.createElement('span')
  span.style.cssText='display:block!important;white-space:pre-wrap;min-height:1em'
@@ -229,6 +248,50 @@ async function load(map,folder=false,handle=null){
  controls.forEach(n=>n.disabled=true)
  try{await loadFiles(map,folder)}finally{controls.forEach(n=>n.disabled=false)}
 }
+function migrateLines(src){
+ if(!src.includes('function liveWords(changes){')&&!src.includes('data-trim-line='))return src
+ const doc=new DOMParser().parseFromString(src,'text/html')
+ let changed=false
+ for(const para of doc.querySelectorAll('p')){
+ const rows=[...para.childNodes]
+ if(!rows.length||!rows.every(n=>n.nodeType===1&&n.matches('span[data-trim-line]')))continue
+ const paragraphs=rows.map((line,i)=>{
+ const row=para.cloneNode(false)
+ if(i)row.removeAttribute('id')
+ row.dataset.trimLine=line.dataset.trimLine
+ row.append(...line.childNodes)
+ if(!row.hasChildNodes())row.append(doc.createElement('br'))
+ return row
+ })
+ para.replaceWith(...paragraphs);changed=true
+ }
+ for(const script of doc.querySelectorAll('script:not([src])')){
+ const code=script.textContent.trim()
+ if(!code.startsWith('(function liveWords(changes){')||!code.includes('trim.text.rules.1'))continue
+ const start=code.lastIndexOf('})([[')
+ if(start<0)continue
+ let rules
+ try{rules=JSON.parse(code.slice(start+3,-1))}catch{continue}
+ if(!Array.isArray(rules)||!rules.every(Array.isArray))continue
+ let upgrade=false
+ for(const rule of rules){
+ const [sel,attr,,ordinal,value,slot]=rule
+ if(attr||typeof value!=='string'||!value.includes('\n'))continue
+ let host
+ try{host=doc.querySelector(sel)}catch{continue}
+ rule[6]='row'+Math.random().toString(36).slice(2)
+ const texts=host?[...host.childNodes].filter(n=>n.nodeType===3):[]
+ const node=texts[slot]||texts.filter(n=>n.data===value)[ordinal]
+ if(node?.data===value)putLines(node,value,rule[6])
+ upgrade=true
+ }
+ if(upgrade){
+ script.textContent='('+liveWords+')('+JSON.stringify(rules).replaceAll('<','\\u003c')+','+putLines+')'
+ changed=true
+ }
+ }
+ return changed?(doc.doctype?'<!doctype html>\n':'')+doc.documentElement.outerHTML:src
+}
 async function loadFiles(map,folder){
  
  files=map;project=folder;pages=Object.create(null);urls=Object.create(null)
@@ -247,7 +310,7 @@ async function loadFiles(map,folder){
  }
  for(let p of names)if(/\.(css|m?js)$/i.test(p))await rewrite(p)
  $('page')?.replaceChildren()
- for(let p of html){pages[p]={src:await files[p].text(),edits:[],redo:[]};$('page')?.add(new Option(p,p))}
+ for(let p of html){const originalText=await files[p].text(),src=migrateLines(originalText);pages[p]={src,migrated:src!==originalText,edits:[],redo:[]};$('page')?.add(new Option(p,p))}
  path=html.find(p=>/^index\.html?$/i.test(p))||html[0];if($('page'))$('page').value=path
  render()
 }
@@ -278,7 +341,7 @@ document.addEventListener('input',e=>{
 })
 const decoration={background:'background:none!important',border:'border:none!important;outline:none!important',shadow:'box-shadow:none!important;text-shadow:none!important;filter:none!important',before:'content:none!important',after:'content:none!important',marker:'list-style:none!important'}
 function liveWords(changes,putLines){
- const key=Symbol.for('trim.text.rules.1')
+ const key=Symbol.for('trim.text.rules.2')
  if(window[key])return window[key](changes)
  const rules=[],seen=new WeakMap()
  const observer=new MutationObserver(apply)
@@ -329,7 +392,7 @@ function liveWords(changes,putLines){
  if(!cache){cache=new Map();seen.set(node,cache)}
  if(cache.get(r)===s)continue
  const next=r.replace(s)
- if(next!==s){if(r.attr)node[prop]=next;else putLines(node,next,r.group);cache.set(r,next)}
+ if(next!==s||(!r.attr&&r.group&&s===r.old&&s.includes('\n'))){if(r.attr)node[prop]=next;else putLines(node,next,r.group);cache.set(r,next)}
  }
  }finally{observer.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['placeholder','value','alt']})}
  }
@@ -492,7 +555,7 @@ function wordRule(e){return [e.selector,e.attr,e.before,e.ordinal,e.value,e.slot
 function commitWords(){
  const value=$('words').value
  $('wordBox').close()
- if(!pending||pending.token!==token||value===pending.before)return
+ if(!pending||pending.token!==token||(value===pending.before&&(pending.attr||!value.includes('\n'))))return
  const edit={...pending,value,group:!pending.attr&&value.includes('\n')?'row'+Math.random().toString(36).slice(2):null}
  current().edits.push(edit);current().redo=[]
  send('write',{attr:edit.attr,value,rule:wordRule(edit)});selected=null;update()
@@ -508,7 +571,7 @@ async function zip(){
  let chunks=[],central=[],offset=0,enc=new TextEncoder()
  function record(...fields){let b=[];for(let x of fields){let n=Array.isArray(x)?4:2,v=Number(x);while(n--){b.push(v&255);v>>>=8}}return new Uint8Array(b)}
  for(let p of Object.keys(files)){
- let name=enc.encode(p),data=pages[p]?.edits.length?enc.encode(build(p)):new Uint8Array(await files[p].arrayBuffer()),crc=-1
+ let name=enc.encode(p),data=pages[p]?.migrated||pages[p]?.edits.length?enc.encode(build(p)):new Uint8Array(await files[p].arrayBuffer()),crc=-1
  for(let x of data){crc^=x;for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0)}
  let fields=[20,2048,0,0,33,[~crc],[data.length],[data.length],name.length,0]
  let local=record([0x04034b50],...fields)
