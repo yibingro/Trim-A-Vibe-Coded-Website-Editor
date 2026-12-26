@@ -78,7 +78,7 @@ main #panelToggle,main:not(.folded) #panelToggle{border:0;box-shadow:none;cursor
 <rect width="100%" height="100%" filter="url(#grain)" opacity=".19" pointer-events="none"></rect></svg><aside>New<br>edition!</aside></figure>
 <footer><span>01　/　THE VALLEY</span><span>48° 12′ N　　↓</span></footer>
 </template>
-<dialog id="wordBox"><h3 id="wordTitle">修改文字</h3><textarea id="words" aria-labelledby="wordTitle" spellcheck="false"></textarea><small>Enter 保存　Shift + Enter 换行　Esc 取消</small><div class="row"><button id="wordCancel" class="push">取消</button><button class="green" id="wordSave">保存文字</button></div></dialog>
+<dialog id="wordBox"><h3 id="wordTitle">修改文字</h3><textarea id="words" aria-labelledby="wordTitle" spellcheck="false"></textarea><small>Enter 保存　Shift + Enter 换行分段　Esc 取消</small><div class="row"><button id="wordCancel" class="push">取消</button><button class="green" id="wordSave">保存文字</button></div></dialog>
 <script>
 addEventListener('DOMContentLoaded',()=>{
 const original='<!doctype html>\n'+document.documentElement.outerHTML
@@ -99,7 +99,22 @@ function liftContent(box){
  const contents=[...box.childNodes].filter(n=>n!==heading)
  box.replaceWith(...contents)
 }
-function bridge(key,toggleKey,liftContent,liveWords){
+function putLines(node,value,group,register){
+ const host=node.parentElement
+ if(!group||!value.includes('\n')||!host||host.namespaceURI!=='http://www.w3.org/1999/xhtml'||host.matches('textarea,option,script,style,title')){
+ node.data=value;return
+ }
+ const rows=value.split('\n').map((line,i)=>{
+ const span=node.ownerDocument.createElement('span')
+ span.style.cssText='display:block!important;white-space:pre-wrap;min-height:1em'
+ span.textContent=line
+ span.dataset.trimLine=group+'-'+i
+ if(register)register(span,group+'-'+i)
+ return span
+ })
+ node.replaceWith(...rows)
+}
+function bridge(key,toggleKey,liftContent,liveWords,putLines){
  let picking=true,target,layer
  const tell=(cmd,arg)=>window.parent.postMessage({token:key,cmd,arg},'*')
  const esc=CSS.escape
@@ -154,6 +169,7 @@ function bridge(key,toggleKey,liftContent,liveWords){
  function pathFor(node){
  let parts=[]
  for(let n=node;n&&n!==document.documentElement;n=n.parentElement){
+ if(n.dataset?.trimLine){parts.unshift('[data-trim-line="'+esc(n.dataset.trimLine)+'"]');break}
  if(n.id&&document.querySelectorAll('#'+esc(n.id)).length===1){parts.unshift('#'+esc(n.id));break}
  parts.unshift(esc(n.localName)+':nth-of-type('+([...n.parentElement.children].filter(x=>x.localName===n.localName).indexOf(n)+1)+')')
  }
@@ -179,8 +195,8 @@ function bridge(key,toggleKey,liftContent,liveWords){
  if(cmd==='textOnly'&&target)select([...target.childNodes].find(n=>n.nodeType===3&&n.data.trim()))
  if(cmd==='write'&&editingNode){
  if(arg.attr)editingNode[arg.attr]=arg.value
- else editingNode.data=arg.value
- liveWords([arg.rule]);editingNode=null;select(null)
+ else putLines(editingNode,arg.value,arg.rule[6],(el,id)=>{if(editingNode.parentElement.hasAttribute('data-trim-node'))el.setAttribute('data-trim-node',id)})
+ liveWords([arg.rule],putLines);editingNode=null;select(null)
  }
  if(cmd==='unwrap'&&wrapper){liftContent(wrapper);stack=[];wrapper=null;select(null)}
  if(cmd==='remove'){target?.remove();select(null)}
@@ -261,12 +277,12 @@ document.addEventListener('input',e=>{
  a.redo=[];update()
 })
 const decoration={background:'background:none!important',border:'border:none!important;outline:none!important',shadow:'box-shadow:none!important;text-shadow:none!important;filter:none!important',before:'content:none!important',after:'content:none!important',marker:'list-style:none!important'}
-function liveWords(changes){
+function liveWords(changes,putLines){
  const key=Symbol.for('trim.text.rules.1')
  if(window[key])return window[key](changes)
  const rules=[],seen=new WeakMap()
  const observer=new MutationObserver(apply)
- function compile([selector,attr,old,ordinal,value,slot]){
+ function compile([selector,attr,old,ordinal,value,slot,group]){
  let start=0,end=0
  while(start<Math.min(old.length,value.length)&&old[start]===value[start])start++
  while(end<Math.min(old.length,value.length)-start&&old.at(-end-1)===value.at(-end-1))end++
@@ -296,7 +312,7 @@ function liveWords(changes){
  if(start&&end&&s.includes(from)&&!s.includes(value))return s.replace(from,()=>to)
  return s
  }
- return {selector,attr,old,ordinal,slot,replace}
+ return {selector,attr,old,ordinal,slot,group,replace}
  }
  function apply(){
  observer.disconnect()
@@ -313,7 +329,7 @@ function liveWords(changes){
  if(!cache){cache=new Map();seen.set(node,cache)}
  if(cache.get(r)===s)continue
  const next=r.replace(s)
- if(next!==s){node[prop]=next;cache.set(r,next)}
+ if(next!==s){if(r.attr)node[prop]=next;else putLines(node,next,r.group);cache.set(r,next)}
  }
  }finally{observer.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['placeholder','value','alt']})}
  }
@@ -364,7 +380,7 @@ function build(p,preview=false){
  else el.setAttribute(e.attr,e.value)
  }else{
  const text=[...el.childNodes].filter(n=>n.nodeType===3&&n.data===e.before)[e.ordinal]
- if(text)text.data=e.value
+ if(text)putLines(text,e.value,e.group,(span,id)=>{nodes[id]=span;if(preview)span.setAttribute('data-trim-node',id)})
  }
  }
  changes.push(wordRule(e))
@@ -392,7 +408,7 @@ function build(p,preview=false){
  }
  if(changes.length){
  const patch=d.createElement('script')
- patch.textContent='('+liveWords+')('+JSON.stringify(changes).replaceAll('<','\\u003c')+')'
+ patch.textContent='('+liveWords+')('+JSON.stringify(changes).replaceAll('<','\\u003c')+','+putLines+')'
  d.body.append(patch)
  }
  if(preview){
@@ -404,7 +420,7 @@ function build(p,preview=false){
  if(n.localName==='style')n.textContent=css(n.textContent,p)
  n.removeAttribute('integrity')
  }
- let s=d.createElement('script');s.textContent='('+bridge+')('+JSON.stringify(token)+','+toggleKey+','+liftContent+','+liveWords+')';d.head.prepend(s)
+ let s=d.createElement('script');s.textContent='('+bridge+')('+JSON.stringify(token)+','+toggleKey+','+liftContent+','+liveWords+','+putLines+')';d.head.prepend(s)
  }
  return (d.doctype?'<!doctype html>\n':'')+d.documentElement.outerHTML
 }
@@ -472,12 +488,12 @@ addEventListener('message',e=>{
  }
 })
 let pending
-function wordRule(e){return [e.selector,e.attr,e.before,e.ordinal,e.value,e.slot]}
+function wordRule(e){return [e.selector,e.attr,e.before,e.ordinal,e.value,e.slot,e.group]}
 function commitWords(){
  const value=$('words').value
  $('wordBox').close()
  if(!pending||pending.token!==token||value===pending.before)return
- const edit={...pending,value}
+ const edit={...pending,value,group:!pending.attr&&value.includes('\n')?'row'+Math.random().toString(36).slice(2):null}
  current().edits.push(edit);current().redo=[]
  send('write',{attr:edit.attr,value,rule:wordRule(edit)});selected=null;update()
 }
